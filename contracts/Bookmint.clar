@@ -15,10 +15,17 @@
 (define-constant err-rental-not-found (err u111))
 (define-constant err-already-subscribed (err u112))
 (define-constant err-already-rented (err u113))
+(define-constant err-series-not-found (err u114))
+(define-constant err-book-already-in-series (err u115))
+(define-constant err-series-not-owned (err u116))
+(define-constant err-invalid-series-discount (err u117))
+(define-constant err-incomplete-series (err u118))
+(define-constant err-series-limit-reached (err u119))
 
 (define-data-var book-id-nonce uint u0)
 (define-data-var platform-fee-percentage uint u250)
 (define-data-var subscription-id-nonce uint u0)
+(define-data-var series-id-nonce uint u0)
 
 (define-map books
   uint
@@ -90,6 +97,54 @@
 (define-map rental-history
   { user: principal, book-id: uint }
   { last-rental-block: uint, total-rentals: uint }
+)
+
+(define-map book-series
+  uint
+  {
+    creator: principal,
+    series-name: (string-ascii 100),
+    description: (string-ascii 300),
+    total-books: uint,
+    books-added: uint,
+    series-discount-percentage: uint,
+    bundle-price: uint,
+    completion-reward: uint,
+    active: bool
+  }
+)
+
+(define-map series-books
+  { series-id: uint, position: uint }
+  {
+    book-id: uint,
+    required-previous: bool
+  }
+)
+
+(define-map book-to-series
+  uint
+  { series-id: uint, position: uint }
+)
+
+(define-map user-series-progress
+  { series-id: uint, user: principal }
+  {
+    books-owned: uint,
+    books-completed: uint,
+    last-book-acquired: uint,
+    bundle-purchased: bool,
+    completion-claimed: bool
+  }
+)
+
+(define-map series-bundle-purchases
+  { series-id: uint, user: principal }
+  {
+    purchase-block: uint,
+    total-paid: uint,
+    books-received: uint
+  }
 )
 
 (define-public (publish-book 
@@ -574,3 +629,349 @@
     )
   )
 )
+
+(define-public (create-book-series 
+  (series-name (string-ascii 100))
+  (description (string-ascii 300))
+  (total-books uint)
+  (series-discount-percentage uint)
+  (completion-reward uint))
+  (let
+    (
+      (new-series-id (+ (var-get series-id-nonce) u1))
+    )
+    (asserts! (> total-books u1) err-invalid-price)
+    (asserts! (<= series-discount-percentage u5000) err-invalid-series-discount)
+    (asserts! (<= total-books u50) err-series-limit-reached)
+    
+    (map-set book-series new-series-id
+      {
+        creator: tx-sender,
+        series-name: series-name,
+        description: description,
+        total-books: total-books,
+        books-added: u0,
+        series-discount-percentage: series-discount-percentage,
+        bundle-price: u0,
+        completion-reward: completion-reward,
+        active: true
+      }
+    )
+    
+    (var-set series-id-nonce new-series-id)
+    (ok new-series-id)
+  )
+)
+
+(define-public (add-book-to-series 
+  (series-id uint)
+  (book-id uint)
+  (position uint)
+  (required-previous bool))
+  (let
+    (
+      (series-data (unwrap! (map-get? book-series series-id) err-series-not-found))
+      (book-data (unwrap! (map-get? books book-id) err-book-not-found))
+      (books-added (get books-added series-data))
+      (total-books (get total-books series-data))
+      (existing-book-series (map-get? book-to-series book-id))
+    )
+    
+    (asserts! (is-eq tx-sender (get creator series-data)) err-series-not-owned)
+    (asserts! (is-eq tx-sender (get publisher book-data)) err-not-token-owner)
+    (asserts! (< books-added total-books) err-series-limit-reached)
+    (asserts! (is-none existing-book-series) err-book-already-in-series)
+    (asserts! (> position u0) err-invalid-price)
+    (asserts! (<= position total-books) err-invalid-price)
+    
+    (map-set series-books 
+      { series-id: series-id, position: position }
+      {
+        book-id: book-id,
+        required-previous: required-previous
+      }
+    )
+    
+    (map-set book-to-series book-id
+      { series-id: series-id, position: position }
+    )
+    
+    (let
+      (
+        (new-books-added (+ books-added u1))
+        (current-bundle-price (get bundle-price series-data))
+        (book-price (get price book-data))
+        (new-bundle-price (+ current-bundle-price book-price))
+        (discount-amount (/ (* new-bundle-price (get series-discount-percentage series-data)) u10000))
+        (final-bundle-price (- new-bundle-price discount-amount))
+      )
+      
+      (map-set book-series series-id
+        (merge series-data 
+          { 
+            books-added: new-books-added,
+            bundle-price: final-bundle-price
+          }
+        )
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (purchase-series-bundle (series-id uint))
+  (let
+    (
+      (series-data (unwrap! (map-get? book-series series-id) err-series-not-found))
+      (bundle-price (get bundle-price series-data))
+      (total-books (get total-books series-data))
+      (books-added (get books-added series-data))
+      (creator (get creator series-data))
+      (existing-purchase (map-get? series-bundle-purchases { series-id: series-id, user: tx-sender }))
+      (platform-fee (/ (* bundle-price (var-get platform-fee-percentage)) u10000))
+      (creator-amount (- bundle-price platform-fee))
+    )
+    
+    (asserts! (get active series-data) err-series-not-found)
+    (asserts! (is-eq books-added total-books) err-incomplete-series)
+    (asserts! (is-none existing-purchase) err-already-exists)
+    (asserts! (> bundle-price u0) err-invalid-price)
+    
+    (try! (stx-transfer? bundle-price tx-sender (as-contract tx-sender)))
+    (try! (as-contract (stx-transfer? creator-amount tx-sender creator)))
+    
+    (map-set publisher-earnings creator 
+      (+ (default-to u0 (map-get? publisher-earnings creator)) creator-amount))
+    
+    (map-set series-bundle-purchases
+      { series-id: series-id, user: tx-sender }
+      {
+        purchase-block: stacks-block-height,
+        total-paid: bundle-price,
+        books-received: u0
+      }
+    )
+    
+    (map-set user-series-progress
+      { series-id: series-id, user: tx-sender }
+      {
+        books-owned: u0,
+        books-completed: u0,
+        last-book-acquired: stacks-block-height,
+        bundle-purchased: true,
+        completion-claimed: false
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (claim-series-book (series-id uint) (position uint))
+  (let
+    (
+      (series-data (unwrap! (map-get? book-series series-id) err-series-not-found))
+      (bundle-purchase (unwrap! (map-get? series-bundle-purchases { series-id: series-id, user: tx-sender }) err-not-token-owner))
+      (series-book (unwrap! (map-get? series-books { series-id: series-id, position: position }) err-book-not-found))
+      (book-id (get book-id series-book))
+      (book-data (unwrap! (map-get? books book-id) err-book-not-found))
+      (user-progress (default-to 
+        { books-owned: u0, books-completed: u0, last-book-acquired: u0, bundle-purchased: false, completion-claimed: false }
+        (map-get? user-series-progress { series-id: series-id, user: tx-sender })))
+      (existing-ownership (map-get? book-owners { book-id: book-id, owner: tx-sender }))
+      (minted-count (get minted-count book-data))
+      (total-supply (get total-supply book-data))
+    )
+    
+    (asserts! (< minted-count total-supply) err-insufficient-funds)
+    (asserts! (is-none existing-ownership) err-already-exists)
+    
+    (if (get required-previous series-book)
+      (asserts! (>= (get books-owned user-progress) (- position u1)) err-incomplete-series)
+      true
+    )
+    
+    (try! (nft-mint? book-nft (+ (* book-id u1000000) minted-count) tx-sender))
+    
+    (map-set book-owners 
+      { book-id: book-id, owner: tx-sender }
+      { purchased-at: stacks-block-height }
+    )
+    
+    (map-set books book-id
+      (merge book-data { minted-count: (+ minted-count u1) })
+    )
+    
+    (map-set user-series-progress
+      { series-id: series-id, user: tx-sender }
+      (merge user-progress 
+        { 
+          books-owned: (+ (get books-owned user-progress) u1),
+          last-book-acquired: stacks-block-height
+        }
+      )
+    )
+    
+    (map-set series-bundle-purchases
+      { series-id: series-id, user: tx-sender }
+      (merge bundle-purchase 
+        { books-received: (+ (get books-received bundle-purchase) u1) }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (claim-completion-reward (series-id uint))
+  (let
+    (
+      (series-data (unwrap! (map-get? book-series series-id) err-series-not-found))
+      (user-progress (unwrap! (map-get? user-series-progress { series-id: series-id, user: tx-sender }) err-not-token-owner))
+      (completion-reward (get completion-reward series-data))
+      (total-books (get total-books series-data))
+      (books-owned (get books-owned user-progress))
+    )
+    
+    (asserts! (is-eq books-owned total-books) err-incomplete-series)
+    (asserts! (not (get completion-claimed user-progress)) err-already-exists)
+    (asserts! (> completion-reward u0) err-invalid-price)
+    
+    (try! (as-contract (stx-transfer? completion-reward tx-sender tx-sender)))
+    
+    (map-set user-series-progress
+      { series-id: series-id, user: tx-sender }
+      (merge user-progress { completion-claimed: true })
+    )
+    
+    (ok completion-reward)
+  )
+)
+
+(define-public (update-series-status (series-id uint) (active bool))
+  (let
+    (
+      (series-data (unwrap! (map-get? book-series series-id) err-series-not-found))
+    )
+    
+    (asserts! (is-eq tx-sender (get creator series-data)) err-series-not-owned)
+    
+    (map-set book-series series-id
+      (merge series-data { active: active })
+    )
+    
+    (ok true)
+  )
+)
+
+(define-read-only (get-series-info (series-id uint))
+  (map-get? book-series series-id)
+)
+
+(define-read-only (get-series-book (series-id uint) (position uint))
+  (map-get? series-books { series-id: series-id, position: position })
+)
+
+(define-read-only (get-book-series-info (book-id uint))
+  (map-get? book-to-series book-id)
+)
+
+(define-read-only (get-user-series-progress (series-id uint) (user principal))
+  (map-get? user-series-progress { series-id: series-id, user: user })
+)
+
+(define-read-only (get-series-bundle-purchase (series-id uint) (user principal))
+  (map-get? series-bundle-purchases { series-id: series-id, user: user })
+)
+
+(define-read-only (is-series-complete (series-id uint))
+  (let
+    (
+      (series-data (map-get? book-series series-id))
+    )
+    
+    (match series-data
+      some-series (is-eq (get books-added some-series) (get total-books some-series))
+      false
+    )
+  )
+)
+
+(define-read-only (calculate-series-savings (series-id uint))
+  (let
+    (
+      (series-data (map-get? book-series series-id))
+    )
+    
+    (match series-data
+      some-series 
+        (let
+          (
+            (total-individual-price (/ (* (get bundle-price some-series) u10000) 
+                                      (- u10000 (get series-discount-percentage some-series))))
+            (bundle-price (get bundle-price some-series))
+          )
+          (some (- total-individual-price bundle-price))
+        )
+      none
+    )
+  )
+)
+
+(define-read-only (get-total-series)
+  (var-get series-id-nonce)
+)
+
+(define-read-only (can-claim-next-book (series-id uint) (user principal) (position uint))
+  (let
+    (
+      (series-book (map-get? series-books { series-id: series-id, position: position }))
+      (user-progress (map-get? user-series-progress { series-id: series-id, user: user }))
+      (bundle-purchase (map-get? series-bundle-purchases { series-id: series-id, user: user }))
+    )
+    
+    (match series-book
+      some-book-data 
+        (match user-progress
+          some-progress-data
+            (match bundle-purchase
+              some-purchase-data
+                (if (get required-previous some-book-data)
+                  (>= (get books-owned some-progress-data) (- position u1))
+                  true
+                )
+              false
+            )
+          false
+        )
+      false
+    )
+  )
+)
+
+(define-read-only (get-series-completion-status (series-id uint) (user principal))
+  (let
+    (
+      (series-data (map-get? book-series series-id))
+      (user-progress (map-get? user-series-progress { series-id: series-id, user: user }))
+    )
+    
+    (match series-data
+      some-series-info
+        (match user-progress
+          some-progress-info
+            (some {
+              total-books: (get total-books some-series-info),
+              books-owned: (get books-owned some-progress-info),
+              completion-percentage: (/ (* (get books-owned some-progress-info) u10000) (get total-books some-series-info)),
+              completion-claimed: (get completion-claimed some-progress-info)
+            })
+          none
+        )
+      none
+    )
+  )
+)
+
+
