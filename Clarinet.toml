@@ -9,6 +9,10 @@ requirements = []
 path = 'contracts/Bookmint.clar'
 clarity_version = 3
 epoch = 3.1
+[contracts.BookLendingPool]
+path = 'contracts/BookLendingPool.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
